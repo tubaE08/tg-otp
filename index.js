@@ -5,8 +5,13 @@ const axios = require("axios");
 // সরাসরি এখানে মান বসিয়ে Commit করলেই চলবে
 // ==========================================
 const BOT_TOKEN = "9156463521:AAEASg2B7Q2_FzY7XdExB-zwD2v5wvS5Cuw"; // আপনার BotFather টোকেন এখানে দিন
-const UPDATES_API_URL = "https://zebra-api-one.vercel.app/api/get-updates";
-const NUMBER_API_URL = "https://zebra-api-one.vercel.app/api/get-number";
+const API_BASE = "https://api.zebrasms.com/api/v1";
+const MAUTH_KEY = "1DSBIXIEEUC";
+
+const GETNUM_URL = `${API_BASE}/publicapi/getnum`;
+const GETUPDATE_URL = `${API_BASE}/publicapi/getupdate`;
+const LIVEACCESS_URL = `${API_BASE}/publicapi/liveaccess`;
+
 const DEV_CONTACT = "@Efty67";
 const BOT_NAME = "Efty OTP Bot";
 const BOT_TAG = "V2.0 LIVE";
@@ -14,14 +19,13 @@ const BOT_TAG = "V2.0 LIVE";
 
 const bot = new Telegraf(BOT_TOKEN);
 
-const SERVICE_FILTERS = [
+const SENDER_FILTERS = [
   "সব সার্ভিস",
+  "verify",
   "WhatsApp",
-  "IMO",
+  "Facebook",
   "Instagram",
   "Telegram",
-  "Facebook",
-  "VERIFY",
 ];
 
 const userSessions = new Map();
@@ -29,7 +33,7 @@ const userSessions = new Map();
 function getUser(userId) {
   if (!userSessions.has(userId)) {
     userSessions.set(userId, {
-      serviceFilter: "সব সার্ভিস",
+      senderFilter: "সব সার্ভিস",
       selectedRange: null,
       activeNumber: null,
       expiresMs: null,
@@ -40,7 +44,6 @@ function getUser(userId) {
   return userSessions.get(userId);
 }
 
-// বিশ্বের ডায়ালিং কোড -> [ISO2, Country Name]
 const DIAL_CODE_MAP = {
   "1242": ["BS", "Bahamas"], "1246": ["BB", "Barbados"], "1268": ["AG", "Antigua & Barbuda"],
   "1345": ["KY", "Cayman Islands"], "1441": ["BM", "Bermuda"], "1758": ["LC", "St. Lucia"],
@@ -167,36 +170,6 @@ function formatRemainingTime(expiresMs) {
   return `${diffMin} min`;
 }
 
-// API #1: /api/get-updates
-async function callUpdatesApi(params = {}) {
-  try {
-    const res = await axios.get(UPDATES_API_URL, {
-      params,
-      timeout: 12000,
-    });
-    if (res.data?.meta && res.data.meta.code !== 0) return null;
-    return res.data;
-  } catch (err) {
-    console.error("get-updates error:", err.message);
-    return null;
-  }
-}
-
-// API #2: /api/get-number
-async function callNumberApi(params = {}) {
-  try {
-    const res = await axios.get(NUMBER_API_URL, {
-      params,
-      timeout: 12000,
-    });
-    if (res.data?.meta && res.data.meta.code !== 0) return null;
-    return res.data;
-  } catch (err) {
-    console.error("get-number error:", err.message);
-    return null;
-  }
-}
-
 function getRows(payload) {
   if (!payload) return [];
   if (Array.isArray(payload?.data?.rows)) return payload.data.rows;
@@ -205,87 +178,123 @@ function getRows(payload) {
   return [];
 }
 
-// API থেকে সচল রেঞ্জসমূহ (rows-এ `ranges` অ্যারে বা `range` ফিল্ড থেকে)
-async function getActiveRanges(serviceFilter = "সব সার্ভিস") {
-  const payload = await callUpdatesApi({
-    ...(serviceFilter !== "সব সার্ভিস" ? { service: serviceFilter, sender: serviceFilter } : {}),
-  });
-  const rows = getRows(payload);
+// 1) POST /publicapi/getnum
+async function apiGetNumber(range) {
+  try {
+    const body = range ? { range } : {};
+    const res = await axios.post(GETNUM_URL, body, {
+      headers: {
+        MAuth: MAUTH_KEY,
+        "Content-Type": "application/json",
+      },
+      timeout: 12000,
+    });
+    if (res.data?.meta && res.data.meta.code !== 0) return null;
+    const rows = getRows(res.data);
+    const first = rows[0] || res.data?.data || res.data;
+    if (!first || !first.number) return null;
+
+    return {
+      number: String(first.number).replace(/^\+?/, "+"),
+      range: first.range || range || "API",
+      country: first.country || "",
+      iso2: first.iso2 || "",
+      operator: first.operator || "",
+      dialCode: first.dial_code || "",
+      expiresMs: first.expires_ms || null,
+    };
+  } catch (err) {
+    console.error("getnum error:", err.message);
+    return null;
+  }
+}
+
+// 2) GET /publicapi/getupdate
+async function apiGetUpdate(params = {}) {
+  try {
+    const res = await axios.get(GETUPDATE_URL, {
+      params,
+      headers: {
+        MAuth: MAUTH_KEY,
+      },
+      timeout: 12000,
+    });
+    if (res.data?.meta && res.data.meta.code !== 0) return [];
+    return getRows(res.data);
+  } catch (err) {
+    console.error("getupdate error:", err.message);
+    return [];
+  }
+}
+
+// 3) GET /publicapi/liveaccess?sender=...
+async function apiLiveAccess(senderFilter = "সব সার্ভিস") {
+  try {
+    const params =
+      senderFilter && senderFilter !== "সব সার্ভিস"
+        ? { sender: senderFilter }
+        : {};
+    const res = await axios.get(LIVEACCESS_URL, {
+      params,
+      headers: {
+        MAuth: MAUTH_KEY,
+      },
+      timeout: 12000,
+    });
+    if (res.data?.meta && res.data.meta.code !== 0) return [];
+    return getRows(res.data);
+  } catch (err) {
+    console.error("liveaccess error:", err.message);
+    return [];
+  }
+}
+
+// API থেকে আসা সচল রেঞ্জসমূহ (`liveaccess` ও `getupdate` থেকে)
+async function getActiveRangesFromApi(senderFilter) {
+  const liveRows = await apiLiveAccess(senderFilter);
+  const updateRows = liveRows.length === 0 ? await apiGetUpdate() : [];
+  const sourceRows = liveRows.length > 0 ? liveRows : updateRows;
+
   const map = new Map();
 
-  for (const row of rows) {
-    const senderOrService = row.sender || row.service || row.app || "";
+  for (const row of sourceRows) {
+    const sender = row.sender || row.service || "";
 
-    // যদি row.ranges অ্যারে থাকে (যেমন: ["22501XXX", "225071XXX"])
     if (Array.isArray(row.ranges)) {
       for (const rng of row.ranges) {
-        const rangeCode = String(rng || "").trim();
-        if (!rangeCode) continue;
-        if (!map.has(rangeCode)) {
-          map.set(rangeCode, {
-            rangeCode,
-            services: new Set(senderOrService ? [senderOrService] : []),
-            totalCount: Number(row.count) || 0,
+        const code = String(rng || "").trim();
+        if (!code) continue;
+        if (!map.has(code)) {
+          map.set(code, {
+            rangeCode: code,
+            senders: new Set(sender ? [sender] : []),
+            count: Number(row.count) || 0,
           });
-        } else if (senderOrService) {
-          map.get(rangeCode).services.add(senderOrService);
+        } else if (sender) {
+          map.get(code).senders.add(sender);
         }
       }
     }
 
-    // যদি row.range বা row.number থাকে
     const singleRange = String(row.range || "").trim();
     if (singleRange) {
       if (!map.has(singleRange)) {
         map.set(singleRange, {
           rangeCode: singleRange,
-          services: new Set(senderOrService ? [senderOrService] : []),
-          totalCount: Number(row.count) || 1,
+          senders: new Set(sender ? [sender] : []),
+          count: Number(row.count) || 1,
         });
-      } else if (senderOrService) {
-        map.get(singleRange).services.add(senderOrService);
+      } else if (sender) {
+        map.get(singleRange).senders.add(sender);
       }
     }
   }
 
   return Array.from(map.values()).map((x) => ({
     rangeCode: x.rangeCode,
-    services: Array.from(x.services),
-    count: x.totalCount,
+    senders: Array.from(x.senders),
+    count: x.count,
   }));
-}
-
-// API থেকে নম্বর জেনারেট (`data.rows[0]`)
-async function generateNumberFromApi(rangeCode, serviceFilter) {
-  const cleanPrefix = rangeCode ? String(rangeCode).replace(/X+$/i, "") : "";
-  const payload = await callNumberApi({
-    ...(rangeCode ? { range: rangeCode, prefix: cleanPrefix } : {}),
-    ...(serviceFilter !== "সব সার্ভিস" ? { service: serviceFilter, sender: serviceFilter } : {}),
-  });
-
-  const rows = getRows(payload);
-  const first = rows[0] || payload?.data || payload;
-  if (!first || !first.number) return null;
-
-  return {
-    number: String(first.number).replace(/^\+?/, "+"),
-    range: first.range || rangeCode || "API",
-    country: first.country || "",
-    iso2: first.iso2 || "",
-    operator: first.operator || "",
-    dialCode: first.dial_code || "",
-    expiresMs: first.expires_ms || null,
-    service: first.sender || first.service || serviceFilter,
-  };
-}
-
-// লাইভ SMS / OTP rows আনা
-async function getSmsRows(number = null) {
-  const cleanNum = number ? String(number).replace(/^\+/, "") : undefined;
-  const payload = await callUpdatesApi({
-    ...(cleanNum ? { number: cleanNum, phone: cleanNum } : {}),
-  });
-  return getRows(payload).filter((r) => Boolean(r.message || r.sms || r.text || r.otp));
 }
 
 function inboxKeyboard() {
@@ -308,23 +317,23 @@ function welcomeMessage(firstName = "Friend") {
 
 async function sendRangesInbox(ctx, isEdit = false) {
   const state = getUser(ctx.from.id);
-  const ranges = await getActiveRanges(state.serviceFilter);
+  const ranges = await getActiveRangesFromApi(state.senderFilter);
 
   const filterButtons = [];
-  for (let i = 0; i < SERVICE_FILTERS.length; i += 2) {
+  for (let i = 0; i < SENDER_FILTERS.length; i += 2) {
     const row = [];
-    const s1 = SERVICE_FILTERS[i];
+    const s1 = SENDER_FILTERS[i];
     row.push(
       Markup.button.callback(
-        state.serviceFilter === s1 ? `✓ ${s1}` : `${getServiceIcon(s1)} ${s1}`,
+        state.senderFilter === s1 ? `✓ ${s1}` : `${getServiceIcon(s1)} ${s1}`,
         `f_${encodeURIComponent(s1)}`
       )
     );
-    if (SERVICE_FILTERS[i + 1]) {
-      const s2 = SERVICE_FILTERS[i + 1];
+    if (SENDER_FILTERS[i + 1]) {
+      const s2 = SENDER_FILTERS[i + 1];
       row.push(
         Markup.button.callback(
-          state.serviceFilter === s2 ? `✓ ${s2}` : `${getServiceIcon(s2)} ${s2}`,
+          state.senderFilter === s2 ? `✓ ${s2}` : `${getServiceIcon(s2)} ${s2}`,
           `f_${encodeURIComponent(s2)}`
         )
       );
@@ -335,9 +344,9 @@ async function sendRangesInbox(ctx, isEdit = false) {
   if (ranges.length === 0) {
     const emptyText = [
       `📡 *সচল রেঞ্জসমূহ* \`0 Active\``,
-      `🎯 *সার্ভিস ফিল্টার:* \`${state.serviceFilter}\``,
+      `🎯 *ফিল্টার:* \`${state.senderFilter}\``,
       ``,
-      `⚠️ API থেকে বর্তমানে কোনো সচল রেঞ্জ পাওয়া যায়নি।`,
+      `⚠️ API থেকে বর্তমানে কোনো রেঞ্জ পাওয়া যায়নি।`,
     ].join("\n");
 
     const markup = Markup.inlineKeyboard([
@@ -359,7 +368,7 @@ async function sendRangesInbox(ctx, isEdit = false) {
 
   const lines = [
     `📡 *সচল রেঞ্জসমূহ (API থেকে লাইভ)* \`${ranges.length} Active\``,
-    `🎯 *সার্ভিস ফিল্টার:* \`${state.serviceFilter}\``,
+    `🎯 *ফিল্টার:* \`${state.senderFilter}\``,
     `📌 *সিলেক্টেড রেঞ্জ:* \`${state.selectedRange}\``,
     ``,
   ];
@@ -369,15 +378,15 @@ async function sendRangesInbox(ctx, isEdit = false) {
   for (const r of ranges) {
     const selected = state.selectedRange === r.rangeCode;
     const geo = resolveCountry({ input: r.rangeCode });
-    const srvText =
-      r.services.length > 0
-        ? r.services.map((s) => `${getServiceIcon(s)} ${s}`).join(" • ")
+    const senderText =
+      r.senders.length > 0
+        ? r.senders.map((s) => `${getServiceIcon(s)} ${s}`).join(" • ")
         : "Active";
 
     lines.push(
       `${selected ? "🟢" : "⚪"} ${geo.flag} *\`${r.rangeCode}\`* ${selected ? "`✓ সিলেক্টেড`" : "`ক্লিক করুন`"}`
     );
-    lines.push(`   ↳ ${srvText}`);
+    lines.push(`   ↳ ${senderText}`);
     lines.push("");
 
     buttons.push([
@@ -407,14 +416,16 @@ async function sendRangesInbox(ctx, isEdit = false) {
 
 async function sendGeneratedNumberInbox(ctx) {
   const state = getUser(ctx.from.id);
+  const targetRange = state.selectedRange;
+
   const wait = await ctx.reply(
-    state.selectedRange
-      ? `⚡ \`${state.selectedRange}\` রেঞ্জ থেকে নম্বর জেনারেট হচ্ছে...`
+    targetRange
+      ? `⚡ \`${targetRange}\` রেঞ্জ থেকে নম্বর জেনারেট হচ্ছে...`
       : `⚡ নম্বর জেনারেট হচ্ছে...`,
     { parse_mode: "Markdown" }
   );
 
-  const res = await generateNumberFromApi(state.selectedRange, state.serviceFilter);
+  const res = await apiGetNumber(targetRange);
   try {
     await ctx.deleteMessage(wait.message_id);
   } catch (_) {}
@@ -464,28 +475,35 @@ async function sendGeneratedNumberInbox(ctx) {
 }
 
 async function sendLiveFeedInbox(ctx) {
-  const rows = await getSmsRows();
-  if (!rows.length) {
+  const state = getUser(ctx.from.id);
+  const liveRows = await apiLiveAccess(state.senderFilter);
+  const updateRows = await apiGetUpdate();
+
+  const smsRows = updateRows.filter((r) => Boolean(r.message));
+  const displayRows = smsRows.length > 0 ? smsRows : liveRows;
+
+  if (!displayRows.length) {
     return ctx.replyWithMarkdown(
       [
         `🔴 *লাইভ OTP ফিড (সব রেঞ্জ ও সোশ্যাল মিডিয়া)* \`LIVE\``,
         ``,
-        `বর্তমানে কোনো লাইভ কোড পাওয়া যায়নি। কিছুক্ষণ পর আবার চেক করুন।`,
+        `বর্তমানে কোনো লাইভ আপডেট পাওয়া যায়নি। কিছুক্ষণ পর আবার চেক করুন।`,
         `👨‍💻 Developer: ${DEV_CONTACT}`,
       ].join("\n"),
       inboxKeyboard()
     );
   }
 
-  const lines = rows.slice(0, 8).map((row, idx) => {
-    const sender = row.sender || row.service || "OTP";
+  const lines = displayRows.slice(0, 8).map((row, idx) => {
+    const sender = row.sender || state.senderFilter || "OTP";
+    const sampleNum = row.number || (Array.isArray(row.ranges) ? row.ranges[0] : "") || "";
     const geo = resolveCountry({
-      input: row.number || "",
+      input: sampleNum,
       country: row.country || "",
     });
-    const msg = row.message || row.sms || row.text || "";
-    const code = extractOtpCode(msg) || "LIVE";
-    return `${idx + 1}. ${getServiceIcon(sender)} *${sender}* | ${geo.flag} \`${maskNumber(row.number)}\` | কোড: \`${code}\``;
+    const code = extractOtpCode(row.message || "") || "LIVE";
+    const numDisplay = row.number ? `\`${maskNumber(row.number)}\`` : `\`${sampleNum || "Active"}\``;
+    return `${idx + 1}. ${getServiceIcon(sender)} *${sender}* | ${geo.flag} ${numDisplay} | কোড: \`${code}\``;
   });
 
   await ctx.replyWithMarkdown(
@@ -520,8 +538,8 @@ bot.hears("👨‍💻 Developer Contact", (ctx) =>
 
 bot.action(/^f_(.+)$/, async (ctx) => {
   const state = getUser(ctx.from.id);
-  state.serviceFilter = decodeURIComponent(ctx.match[1]);
-  await ctx.answerCbQuery(`ফিল্টার: ${state.serviceFilter}`);
+  state.senderFilter = decodeURIComponent(ctx.match[1]);
+  await ctx.answerCbQuery(`ফিল্টার: ${state.senderFilter}`);
   await sendRangesInbox(ctx, true);
 });
 
@@ -549,6 +567,9 @@ bot.action("ranges_inbox", async (ctx) => {
 
 // ব্যাকগ্রাউন্ড পোলিং: ইউজারের নেওয়া নাম্বারে SMS/OTP এলে ইনবক্সে পাঠানো
 setInterval(async () => {
+  const allUpdates = await apiGetUpdate();
+  if (!allUpdates.length) return;
+
   for (const [userId, state] of userSessions.entries()) {
     if (!state.activeNumber || !state.createdAt) continue;
 
@@ -561,24 +582,21 @@ setInterval(async () => {
       continue;
     }
 
-    const rows = await getSmsRows(state.activeNumber);
     const targetDigits = String(state.activeNumber).replace(/\D/g, "");
 
-    for (const row of rows) {
+    for (const row of allUpdates) {
       const rowDigits = String(row.number || "").replace(/\D/g, "");
-      if (rowDigits && targetDigits && rowDigits !== targetDigits) {
-        continue;
-      }
+      if (!rowDigits || rowDigits !== targetDigits) continue;
 
-      const text = row.message || row.sms || row.text || row.otp || "";
+      const text = row.message || "";
       if (!text) continue;
 
-      const key = `${row.number || targetDigits}_${row.at_ms || ""}_${text}`;
+      const key = `${rowDigits}_${row.at_ms || ""}_${text}`;
       if (state.seenOtps.has(key)) continue;
       state.seenOtps.add(key);
 
       const code = extractOtpCode(text);
-      const sender = row.sender || row.service || "SMS";
+      const sender = row.sender || "SMS";
 
       try {
         await bot.telegram.sendMessage(
