@@ -19,31 +19,34 @@ const BOT_TAG = "V2.0 LIVE";
 
 const bot = new Telegraf(BOT_TOKEN);
 
-const SENDER_FILTERS = [
+const SERVICE_FILTERS = [
   "সব সার্ভিস",
-  "verify",
   "WhatsApp",
-  "Facebook",
+  "IMO",
   "Instagram",
   "Telegram",
+  "Facebook",
+  "verify",
 ];
 
-const userSessions = new Map();
+// ইউজার স্টেট স্টোর
+const userStates = new Map();
 
 function getUser(userId) {
-  if (!userSessions.has(userId)) {
-    userSessions.set(userId, {
-      senderFilter: "সব সার্ভিস",
+  if (!userStates.has(userId)) {
+    userStates.set(userId, {
+      serviceFilter: "সব সার্ভিস",
       selectedRange: null,
       activeNumber: null,
       expiresMs: null,
       createdAt: null,
-      seenOtps: new Set(),
+      seenOtpKeys: new Set(),
     });
   }
-  return userSessions.get(userId);
+  return userStates.get(userId);
 }
 
+// বিশ্বের ডায়ালিং কোড -> [ISO2, Country Name]
 const DIAL_CODE_MAP = {
   "1242": ["BS", "Bahamas"], "1246": ["BB", "Barbados"], "1268": ["AG", "Antigua & Barbuda"],
   "1345": ["KY", "Cayman Islands"], "1441": ["BM", "Bermuda"], "1758": ["LC", "St. Lucia"],
@@ -249,16 +252,19 @@ async function apiLiveAccess(senderFilter = "সব সার্ভিস") {
   }
 }
 
-// API থেকে আসা সচল রেঞ্জসমূহ (`liveaccess` ও `getupdate` থেকে)
+// সক্রিয় রেঞ্জ লিস্ট পার্স করা (`liveaccess` ও `getupdate` থেকে)
 async function getActiveRangesFromApi(senderFilter) {
   const liveRows = await apiLiveAccess(senderFilter);
   const updateRows = liveRows.length === 0 ? await apiGetUpdate() : [];
   const sourceRows = liveRows.length > 0 ? liveRows : updateRows;
 
   const map = new Map();
+  let totalActiveCount = 0;
 
   for (const row of sourceRows) {
     const sender = row.sender || row.service || "";
+    const rowCount = Number(row.count) || 0;
+    if (rowCount > 0) totalActiveCount += rowCount;
 
     if (Array.isArray(row.ranges)) {
       for (const rng of row.ranges) {
@@ -268,7 +274,6 @@ async function getActiveRangesFromApi(senderFilter) {
           map.set(code, {
             rangeCode: code,
             senders: new Set(sender ? [sender] : []),
-            count: Number(row.count) || 0,
           });
         } else if (sender) {
           map.get(code).senders.add(sender);
@@ -282,7 +287,6 @@ async function getActiveRangesFromApi(senderFilter) {
         map.set(singleRange, {
           rangeCode: singleRange,
           senders: new Set(sender ? [sender] : []),
-          count: Number(row.count) || 1,
         });
       } else if (sender) {
         map.get(singleRange).senders.add(sender);
@@ -290,11 +294,71 @@ async function getActiveRangesFromApi(senderFilter) {
     }
   }
 
-  return Array.from(map.values()).map((x) => ({
+  const list = Array.from(map.values()).map((x) => ({
     rangeCode: x.rangeCode,
     senders: Array.from(x.senders),
-    count: x.count,
   }));
+
+  return {
+    ranges: list,
+    activeBadge: totalActiveCount > 0 ? `${totalActiveCount} Active` : `${list.length} Active`,
+  };
+}
+
+// কোনো নির্দিষ্ট ইউজারের নেওয়া নাম্বারে নতুন OTP এসেছে কি না চেক করে ইনবক্সে পাঠানো
+async function checkAndDeliverUserOtp(userId, preloadedUpdates = null) {
+  const state = userStates.get(userId);
+  if (!state || !state.activeNumber || !state.createdAt) return;
+
+  const expired = state.expiresMs
+    ? Date.now() > Number(state.expiresMs)
+    : Date.now() - state.createdAt > 15 * 60 * 1000;
+
+  if (expired) {
+    state.activeNumber = null;
+    return;
+  }
+
+  const updates = preloadedUpdates || (await apiGetUpdate());
+  const targetDigits = String(state.activeNumber).replace(/\D/g, "");
+
+  for (const row of updates) {
+    const rowDigits = String(row.number || "").replace(/\D/g, "");
+    if (!rowDigits || rowDigits !== targetDigits) continue;
+
+    const text = row.message || "";
+    if (!text) continue;
+
+    const key = `${rowDigits}_${row.at_ms || ""}_${text}`;
+    if (state.seenOtpKeys.has(key)) continue;
+    state.seenOtpKeys.add(key);
+
+    const code = extractOtpCode(text);
+    const sender = row.sender || "SMS";
+
+    try {
+      await bot.telegram.sendMessage(
+        userId,
+        [
+          `📩 *নতুন OTP এসেছে (Inbox)!*`,
+          `━━━━━━━━━━━━━━━━━━━━━━`,
+          `📞 *Number:* \`${row.number || state.activeNumber}\``,
+          `${getServiceIcon(sender)} *Sender:* \`${sender}\``,
+          code ? `🔐 *OTP Code:* \`${code}\`` : "",
+          `💬 *Message:*`,
+          `\`${text}\``,
+          `━━━━━━━━━━━━━━━━━━━━━━`,
+          `💡 নাম্বার ও কোড-এর ওপর চাপ দিলে কপি হবে`,
+          `👨‍💻 *Developer:* ${DEV_CONTACT}`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        { parse_mode: "Markdown" }
+      );
+    } catch (err) {
+      console.error("Send OTP error:", err.message);
+    }
+  }
 }
 
 function inboxKeyboard() {
@@ -308,29 +372,35 @@ function welcomeMessage(firstName = "Friend") {
   return [
     `🛡️ *${BOT_NAME}* \`${BOT_TAG}\``,
     `হোয়াটসঅ্যাপ, ইমো, ইনস্টাগ্রাম ও সকল সোশ্যাল মিডিয়ার লাইভ OTP রিসিভার`,
-    `🔄 *Auto Sync:* \`ACTIVE\``,
-    ``,
-    `👋 স্বাগতম *${firstName}*! সব আপডেট ও OTP সরাসরি আপনার *Inbox*-এ পাবেন।`,
+    `🟢 *Auto Sync:* \`ACTIVE\``,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `👋 স্বাগতম *${firstName}*!`,
+    `🔹 অ্যাকাউন্ট ছাড়াই সরাসরি সচল রেঞ্জ থেকে নাম্বার নিন`,
+    `🔹 নাম্বার বা কোড-এর ওপর চাপ দিলে সরাসরি কপি হবে`,
+    `🔹 সব আপডেট ও OTP সরাসরি আপনার *Inbox*-এ পাবেন`,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
     `👨‍💻 *Developer:* ${DEV_CONTACT}`,
   ].join("\n");
 }
 
 async function sendRangesInbox(ctx, isEdit = false) {
+  await checkAndDeliverUserOtp(ctx.from.id);
+
   const state = getUser(ctx.from.id);
-  const ranges = await getActiveRangesFromApi(state.senderFilter);
+  const { ranges, activeBadge } = await getActiveRangesFromApi(state.senderFilter);
 
   const filterButtons = [];
-  for (let i = 0; i < SENDER_FILTERS.length; i += 2) {
+  for (let i = 0; i < SERVICE_FILTERS.length; i += 2) {
     const row = [];
-    const s1 = SENDER_FILTERS[i];
+    const s1 = SERVICE_FILTERS[i];
     row.push(
       Markup.button.callback(
         state.senderFilter === s1 ? `✓ ${s1}` : `${getServiceIcon(s1)} ${s1}`,
         `f_${encodeURIComponent(s1)}`
       )
     );
-    if (SENDER_FILTERS[i + 1]) {
-      const s2 = SENDER_FILTERS[i + 1];
+    if (SERVICE_FILTERS[i + 1]) {
+      const s2 = SERVICE_FILTERS[i + 1];
       row.push(
         Markup.button.callback(
           state.senderFilter === s2 ? `✓ ${s2}` : `${getServiceIcon(s2)} ${s2}`,
@@ -343,10 +413,12 @@ async function sendRangesInbox(ctx, isEdit = false) {
 
   if (ranges.length === 0) {
     const emptyText = [
-      `📡 *সচল রেঞ্জসমূহ* \`0 Active\``,
-      `🎯 *ফিল্টার:* \`${state.senderFilter}\``,
-      ``,
-      `⚠️ API থেকে বর্তমানে কোনো রেঞ্জ পাওয়া যায়নি।`,
+      `🛡️ *${BOT_NAME}* \`${BOT_TAG}\``,
+      `📡 *সচল রেঞ্জসমূহ (যেগুলোতে কাজ চলছে)* \`0 Active\``,
+      `🎯 *সার্ভিস ফিল্টার:* \`${state.senderFilter}\``,
+      `━━━━━━━━━━━━━━━━━━━━━━`,
+      `⚠️ বর্তমানে API থেকে কোনো সচল রেঞ্জ পাওয়া যায়নি।`,
+      `💡 অন্য সার্ভিস ফিল্টার বা *⚡ নম্বর জেনারেট করুন* চাপুন।`,
     ].join("\n");
 
     const markup = Markup.inlineKeyboard([
@@ -367,10 +439,10 @@ async function sendRangesInbox(ctx, isEdit = false) {
   }
 
   const lines = [
-    `📡 *সচল রেঞ্জসমূহ (API থেকে লাইভ)* \`${ranges.length} Active\``,
-    `🎯 *ফিল্টার:* \`${state.senderFilter}\``,
-    `📌 *সিলেক্টেড রেঞ্জ:* \`${state.selectedRange}\``,
-    ``,
+    `🛡️ *${BOT_NAME}* \`${BOT_TAG}\` • 🟢 \`Auto Sync\``,
+    `📡 *সচল রেঞ্জসমূহ (যেগুলোতে কাজ চলছে)* \`${activeBadge}\``,
+    `🎯 *সার্ভিস:* \`${state.senderFilter}\` | 📌 *সিলেক্টেড:* \`${state.selectedRange}\``,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
   ];
 
   const buttons = [...filterButtons];
@@ -380,28 +452,29 @@ async function sendRangesInbox(ctx, isEdit = false) {
     const geo = resolveCountry({ input: r.rangeCode });
     const senderText =
       r.senders.length > 0
-        ? r.senders.map((s) => `${getServiceIcon(s)} ${s}`).join(" • ")
-        : "Active";
+        ? r.senders.map((s) => `${getServiceIcon(s)} \`${s}\``).join(" • ")
+        : "`Active`";
 
     lines.push(
-      `${selected ? "🟢" : "⚪"} ${geo.flag} *\`${r.rangeCode}\`* ${selected ? "`✓ সিলেক্টেড`" : "`ক্লিক করুন`"}`
+      `${selected ? "🟢" : "▪️"} ${geo.flag} *\`${r.rangeCode}\`*  ${selected ? "`✓ সিলেক্টেড`" : "`ক্লিক করুন`"}`
     );
     lines.push(`   ↳ ${senderText}`);
-    lines.push("");
 
     buttons.push([
       Markup.button.callback(
-        selected ? `✓ ${r.rangeCode} (সিলেক্টেড)` : `সিলেক্ট: ${r.rangeCode}`,
+        selected ? `✓ ${r.rangeCode} • সিলেক্টেড` : `সিলেক্ট করুন • ${r.rangeCode}`,
         `r_${encodeURIComponent(r.rangeCode)}`
       ),
     ]);
   }
 
+  lines.push(`━━━━━━━━━━━━━━━━━━━━━━`);
   lines.push(`📋 *সিলেক্টেড রেঞ্জ থেকে নম্বর নিন:* \`${state.selectedRange}\``);
+
   buttons.push([
     Markup.button.callback(`⚡ নম্বর জেনারেট করুন (${state.selectedRange})`, "gen_now"),
   ]);
-  buttons.push([Markup.button.callback("🔴 লাইভ OTP ফিড", "live_now")]);
+  buttons.push([Markup.button.callback("🔴 লাইভ OTP ফিড (সব রেঞ্জ ও সোশ্যাল মিডিয়া)", "live_now")]);
 
   const text = lines.join("\n");
   const markup = Markup.inlineKeyboard(buttons);
@@ -415,6 +488,8 @@ async function sendRangesInbox(ctx, isEdit = false) {
 }
 
 async function sendGeneratedNumberInbox(ctx) {
+  await checkAndDeliverUserOtp(ctx.from.id);
+
   const state = getUser(ctx.from.id);
   const targetRange = state.selectedRange;
 
@@ -433,9 +508,9 @@ async function sendGeneratedNumberInbox(ctx) {
   if (!res) {
     return ctx.replyWithMarkdown(
       [
-        `⚠️ *এই মুহূর্তে নম্বর পাওয়া যায়নি।*`,
+        `⚠️ *এই মুহূর্তে নম্বর জেনারেট করা যায়নি।*`,
         `💡 অন্য রেঞ্জ সিলেক্ট করুন অথবা *লাইভ OTP ফিড* চেক করুন।`,
-        `👨‍💻 Developer: ${DEV_CONTACT}`,
+        `👨‍💻 *Developer:* ${DEV_CONTACT}`,
       ].join("\n"),
       inboxKeyboard()
     );
@@ -457,19 +532,21 @@ async function sendGeneratedNumberInbox(ctx) {
   await ctx.replyWithMarkdown(
     [
       `✅ *নম্বর জেনারেট সফল হয়েছে!*`,
-      ``,
+      `━━━━━━━━━━━━━━━━━━━━━━`,
       `${geo.flag} *Country:* \`${geo.country}\` ${geo.dialCode ? `(\`${geo.dialCode}\`)` : ""}`,
       res.operator ? `📶 *Operator:* \`${res.operator}\`` : "",
       `📡 *Range:* \`${res.range}\``,
       `📞 *Number:* \`${res.number}\``,
       `⏳ *Expires in:* \`${formatRemainingTime(res.expiresMs)}\``,
       `🔄 *Status:* \`ওটিপির জন্য অপেক্ষা করছি...\``,
+      `━━━━━━━━━━━━━━━━━━━━━━`,
+      `💡 নাম্বারটির ওপর চাপ দিলে সরাসরি কপি হবে`,
     ]
       .filter(Boolean)
       .join("\n"),
     Markup.inlineKeyboard([
       [Markup.button.callback("🔄 নতুন নম্বর নিন", "gen_now")],
-      [Markup.button.callback("📡 রেঞ্জ পরিবর্তন করুন", "ranges_inbox")],
+      [Markup.button.callback("📡 সচল রেঞ্জসমূহ", "ranges_inbox")],
     ])
   );
 }
@@ -479,6 +556,9 @@ async function sendLiveFeedInbox(ctx) {
   const liveRows = await apiLiveAccess(state.senderFilter);
   const updateRows = await apiGetUpdate();
 
+  // সক্রিয় ইউজারের OTP থাকলে সেটাও সাথে সাথে চেক করে পাঠানো
+  await checkAndDeliverUserOtp(ctx.from.id, updateRows);
+
   const smsRows = updateRows.filter((r) => Boolean(r.message));
   const displayRows = smsRows.length > 0 ? smsRows : liveRows;
 
@@ -486,9 +566,10 @@ async function sendLiveFeedInbox(ctx) {
     return ctx.replyWithMarkdown(
       [
         `🔴 *লাইভ OTP ফিড (সব রেঞ্জ ও সোশ্যাল মিডিয়া)* \`LIVE\``,
-        ``,
-        `বর্তমানে কোনো লাইভ আপডেট পাওয়া যায়নি। কিছুক্ষণ পর আবার চেক করুন।`,
-        `👨‍💻 Developer: ${DEV_CONTACT}`,
+        `কোন রেঞ্জ থেকে কোন অ্যাপে এখন কোড আসছে দেখুন`,
+        `━━━━━━━━━━━━━━━━━━━━━━`,
+        `বর্তমানে কোনো লাইভ কোড পাওয়া যায়নি। কিছুক্ষণ পর আবার চেক করুন।`,
+        `👨‍💻 *Developer:* ${DEV_CONTACT}`,
       ].join("\n"),
       inboxKeyboard()
     );
@@ -502,24 +583,28 @@ async function sendLiveFeedInbox(ctx) {
       country: row.country || "",
     });
     const code = extractOtpCode(row.message || "") || "LIVE";
-    const numDisplay = row.number ? `\`${maskNumber(row.number)}\`` : `\`${sampleNum || "Active"}\``;
-    return `${idx + 1}. ${getServiceIcon(sender)} *${sender}* | ${geo.flag} ${numDisplay} | কোড: \`${code}\``;
+    const numBlock = row.number ? `\`${maskNumber(row.number)}\`` : `\`${sampleNum || "Active"}\``;
+    return `${idx + 1}. ${getServiceIcon(sender)} *${sender}* | ${geo.flag} ${numBlock} | কোড: \`${code}\``;
   });
 
   await ctx.replyWithMarkdown(
     [
       `🔴 *লাইভ OTP ফিড (সব রেঞ্জ ও সোশ্যাল মিডিয়া)* \`LIVE\``,
-      `কোন রেঞ্জ/নাম্বার থেকে কোন সেন্ডারে কোড আসছে দেখুন:`,
-      ``,
+      `কোন রেঞ্জ থেকে কোন অ্যাপে এখন কোড আসছে দেখুন`,
+      `━━━━━━━━━━━━━━━━━━━━━━`,
       ...lines,
-      ``,
-      `👨‍💻 Developer: ${DEV_CONTACT}`,
+      `━━━━━━━━━━━━━━━━━━━━━━`,
+      `👨‍💻 *Developer:* ${DEV_CONTACT}`,
     ].join("\n"),
-    Markup.inlineKeyboard([[Markup.button.callback("⚡ নম্বর জেনারেট করুন", "gen_now")]])
+    Markup.inlineKeyboard([
+      [Markup.button.callback("⚡ নম্বর জেনারেট করুন", "gen_now")],
+      [Markup.button.callback("📡 সচল রেঞ্জসমূহ", "ranges_inbox")],
+    ])
   );
 }
 
 bot.start(async (ctx) => {
+  await checkAndDeliverUserOtp(ctx.from.id);
   await ctx.replyWithMarkdown(
     welcomeMessage(ctx.from?.first_name || "Friend"),
     inboxKeyboard()
@@ -530,11 +615,15 @@ bot.start(async (ctx) => {
 bot.hears("📡 সচল রেঞ্জসমূহ", (ctx) => sendRangesInbox(ctx, false));
 bot.hears("⚡ নম্বর জেনারেট করুন", (ctx) => sendGeneratedNumberInbox(ctx));
 bot.hears("🔴 লাইভ OTP ফিড", (ctx) => sendLiveFeedInbox(ctx));
-bot.hears("👨‍💻 Developer Contact", (ctx) =>
-  ctx.replyWithMarkdown(
-    `🤖 *${BOT_NAME}* \`${BOT_TAG}\`\n👨‍💻 *Developer:* ${DEV_CONTACT}`
-  )
-);
+bot.hears("👨‍💻 Developer Contact", async (ctx) => {
+  await checkAndDeliverUserOtp(ctx.from.id);
+  await ctx.replyWithMarkdown(
+    [
+      `🤖 *${BOT_NAME}* \`${BOT_TAG}\``,
+      `👨‍💻 *Developer:* ${DEV_CONTACT}`,
+    ].join("\n")
+  );
+});
 
 bot.action(/^f_(.+)$/, async (ctx) => {
   const state = getUser(ctx.from.id);
@@ -565,69 +654,28 @@ bot.action("ranges_inbox", async (ctx) => {
   await sendRangesInbox(ctx, false);
 });
 
-// ব্যাকগ্রাউন্ড পোলিং: ইউজারের নেওয়া নাম্বারে SMS/OTP এলে ইনবক্সে পাঠানো
+// Local polling / warm instance sync
 setInterval(async () => {
-  const allUpdates = await apiGetUpdate();
-  if (!allUpdates.length) return;
+  if (userStates.size === 0) return;
+  const updates = await apiGetUpdate();
+  if (!updates.length) return;
 
-  for (const [userId, state] of userSessions.entries()) {
-    if (!state.activeNumber || !state.createdAt) continue;
-
-    const isExpired = state.expiresMs
-      ? Date.now() > Number(state.expiresMs)
-      : Date.now() - state.createdAt > 15 * 60 * 1000;
-
-    if (isExpired) {
-      state.activeNumber = null;
-      continue;
-    }
-
-    const targetDigits = String(state.activeNumber).replace(/\D/g, "");
-
-    for (const row of allUpdates) {
-      const rowDigits = String(row.number || "").replace(/\D/g, "");
-      if (!rowDigits || rowDigits !== targetDigits) continue;
-
-      const text = row.message || "";
-      if (!text) continue;
-
-      const key = `${rowDigits}_${row.at_ms || ""}_${text}`;
-      if (state.seenOtps.has(key)) continue;
-      state.seenOtps.add(key);
-
-      const code = extractOtpCode(text);
-      const sender = row.sender || "SMS";
-
-      try {
-        await bot.telegram.sendMessage(
-          userId,
-          [
-            `📩 *নতুন OTP এসেছে (Inbox)!*`,
-            ``,
-            `📞 *Number:* \`${row.number || state.activeNumber}\``,
-            `${getServiceIcon(sender)} *Sender:* \`${sender}\``,
-            code ? `🔐 *OTP Code:* \`${code}\`` : "",
-            `💬 *Message:*\n\`${text}\``,
-            ``,
-            `👨‍💻 Developer: ${DEV_CONTACT}`,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          { parse_mode: "Markdown" }
-        );
-      } catch (err) {
-        console.error("Inbox OTP send error:", err.message);
-      }
-    }
+  for (const userId of userStates.keys()) {
+    await checkAndDeliverUserOtp(userId, updates);
   }
 }, 8000);
 
 if (process.env.VERCEL) {
   module.exports = async (req, res) => {
-    if (req.method === "POST") {
-      await bot.handleUpdate(req.body, res);
-    } else {
-      res.status(200).send(`${BOT_NAME} ${BOT_TAG} running!`);
+    try {
+      if (req.method === "POST") {
+        await bot.handleUpdate(req.body, res);
+      } else {
+        res.status(200).send(`${BOT_NAME} ${BOT_TAG} running!`);
+      }
+    } catch (err) {
+      console.error("Webhook error:", err);
+      res.status(500).send("Internal Server Error");
     }
   };
 } else {
